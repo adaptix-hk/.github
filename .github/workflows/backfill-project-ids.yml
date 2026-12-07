@@ -1,0 +1,204 @@
+name: Backfill Project Issue No. and Ref. No.
+
+# Repair tool. Scans every issue already on the project and fills in any missing
+# Issue No. / Ref. No. in chronological order. Run manually (dry-run by default).
+# Use this to repair gaps or duplicates caused by cross-repo timing races.
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Preview assignments in logs without updating the project"
+        type: boolean
+        default: true
+
+concurrency:
+  group: project-id-assignment
+  cancel-in-progress: false
+
+env:
+  PROJECT_OWNER: "adaptix-hk"
+  PROJECT_OWNER_TYPE: "organization"
+  PROJECT_NUMBER: 3
+  ISSUE_NO_FIELD: "Issue No."
+  REF_NO_FIELD: "Ref. No."
+  OVERALL_PREFIX: "DWSS"
+  PAD_LENGTH: 5
+
+jobs:
+  backfill:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Backfill Issue No. and Ref. No.
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.PROJECT_TOKEN }}
+          script: |
+            const owner = process.env.PROJECT_OWNER;
+            const ownerType = process.env.PROJECT_OWNER_TYPE;
+            const projectNumber = parseInt(process.env.PROJECT_NUMBER, 10);
+            const issueNoFieldName = process.env.ISSUE_NO_FIELD;
+            const refNoFieldName = process.env.REF_NO_FIELD;
+            const overallPrefix = process.env.OVERALL_PREFIX;
+            const padLength = parseInt(process.env.PAD_LENGTH, 10);
+            const dryRun = context.payload.inputs.dry_run === true || context.payload.inputs.dry_run === "true";
+
+            const TYPE_PREFIX_MAP = {
+              Feature: "Feat",
+              Bug: "Bug",
+              Task: "Task"
+            };
+
+            // 1. Fetch Project ID and Field IDs
+            const projectQuery = `
+              query($owner: String!, $number: Int!) {
+                ${ownerType}(login: $owner) {
+                  projectV2(number: $number) {
+                    id
+                    fields(first: 50) {
+                      nodes {
+                        ... on ProjectV2Field { id name }
+                      }
+                    }
+                  }
+                }
+              }
+            `;
+            const projectData = await github.graphql(projectQuery, { owner, number: projectNumber });
+            const project = projectData[ownerType].projectV2;
+            const projectId = project.id;
+
+            const issueNoField = project.fields.nodes.find(f => f.name === issueNoFieldName);
+            const refNoField = project.fields.nodes.find(f => f.name === refNoFieldName);
+
+            if (!issueNoField || !refNoField) {
+              core.setFailed(`Could not find "${issueNoFieldName}" or "${refNoFieldName}" in Project #${projectNumber}.`);
+              return;
+            }
+
+            // 2. Fetch all existing project items
+            let hasNextPage = true;
+            let cursor = null;
+            const allItems = [];
+
+            const itemsQuery = `
+              query($projectId: ID!, $cursor: String) {
+                node(id: $projectId) {
+                  ... on ProjectV2 {
+                    items(first: 100, after: $cursor) {
+                      pageInfo { hasNextPage endCursor }
+                      nodes {
+                        id
+                        content {
+                          ... on Issue {
+                            number
+                            title
+                            createdAt
+                            issueType { name }
+                          }
+                        }
+                        fieldValues(first: 20) {
+                          nodes {
+                            ... on ProjectV2ItemFieldTextValue {
+                              text
+                              field { ... on ProjectV2Field { name } }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            `;
+
+            while (hasNextPage) {
+              const res = await github.graphql(itemsQuery, { projectId, cursor });
+              const items = res.node.items;
+              allItems.push(...items.nodes);
+              hasNextPage = items.pageInfo.hasNextPage;
+              cursor = items.pageInfo.endCursor;
+            }
+
+            // 3. Filter to Issues only and sort chronologically (oldest first)
+            const issueItems = allItems
+              .filter(item => item.content && item.content.number)
+              .map(item => {
+                let issueNo = "";
+                let refNo = "";
+                for (const fv of item.fieldValues.nodes) {
+                  if (!fv.field || !fv.text) continue;
+                  if (fv.field.name === issueNoFieldName) issueNo = fv.text;
+                  if (fv.field.name === refNoFieldName) refNo = fv.text;
+                }
+                return {
+                  itemId: item.id,
+                  number: item.content.number,
+                  title: item.content.title,
+                  createdAt: item.content.createdAt,
+                  issueType: item.content.issueType?.name || null,
+                  issueNo,
+                  refNo
+                };
+              })
+              .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
+
+            // 4. Find highest existing numbers so we never overwrite or collide
+            let maxOverall = 0;
+            const maxByPrefix = {};
+            const overallRegex = new RegExp(`^${overallPrefix}-(\\d+)$`);
+
+            for (const item of issueItems) {
+              const mOverall = item.issueNo.match(overallRegex);
+              if (mOverall) maxOverall = Math.max(maxOverall, parseInt(mOverall[1], 10));
+
+              for (const prefix of Object.values(TYPE_PREFIX_MAP)) {
+                const mRef = item.refNo.match(new RegExp(`^${prefix}-(\\d+)$`));
+                if (mRef) {
+                  maxByPrefix[prefix] = Math.max(maxByPrefix[prefix] || 0, parseInt(mRef[1], 10));
+                }
+              }
+            }
+
+            // Helper to update a text field
+            const updateField = async (itemId, fieldId, value) => {
+              const mutation = `
+                mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!, $value: String!) {
+                  updateProjectV2ItemFieldValue(input: {
+                    projectId: $projectId,
+                    itemId: $itemId,
+                    fieldId: $fieldId,
+                    value: { text: $value }
+                  }) {
+                    projectV2Item { id }
+                  }
+                }
+              `;
+              await github.graphql(mutation, { projectId, itemId, fieldId, value });
+            };
+
+            // 5. Assign missing IDs in chronological order
+            core.info(`Found ${issueItems.length} issues. Dry Run = ${dryRun}`);
+
+            for (const item of issueItems) {
+              // Assign Issue No. if empty
+              if (!item.issueNo) {
+                maxOverall += 1;
+                const nextIssueNo = `${overallPrefix}-${String(maxOverall).padStart(padLength, "0")}`;
+                core.info(`#${item.number} (${item.title}) -> ${issueNoFieldName}: ${nextIssueNo}`);
+                if (!dryRun) {
+                  await updateField(item.itemId, issueNoField.id, nextIssueNo);
+                }
+              }
+
+              // Assign Ref. No. if Issue Type is mapped and Ref. No. doesn't match
+              const prefix = item.issueType ? TYPE_PREFIX_MAP[item.issueType] : null;
+              if (prefix && !item.refNo.startsWith(`${prefix}-`)) {
+                maxByPrefix[prefix] = (maxByPrefix[prefix] || 0) + 1;
+                const nextRefNo = `${prefix}-${String(maxByPrefix[prefix]).padStart(padLength, "0")}`;
+                core.info(`#${item.number} (${item.title}) [${item.issueType}] -> ${refNoFieldName}: ${nextRefNo}`);
+                if (!dryRun) {
+                  await updateField(item.itemId, refNoField.id, nextRefNo);
+                }
+              }
+            }
