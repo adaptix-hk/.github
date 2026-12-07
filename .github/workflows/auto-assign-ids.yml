@@ -1,0 +1,192 @@
+name: Auto-Assign Project Issue No. and Ref. No.
+
+# Reusable workflow (org-wide). Add a small caller in each repository:
+#
+#   name: Auto-Assign Project IDs
+#   on:
+#     issues:
+#       types: [opened, typed]
+#   jobs:
+#     assign-ids:
+#       uses: adaptix-hk/.github/.github/workflows/auto-assign-ids.yml@main
+#       secrets: inherit
+#
+# Requires a secret named PROJECT_TOKEN: a classic PAT with `repo` + `project`
+# scopes. On GitHub Free, organization-level secrets are NOT visible to private
+# repositories, so the secret must be set on each repository individually.
+
+on:
+  workflow_call:
+
+concurrency:
+  group: project-id-assignment
+  cancel-in-progress: false
+
+env:
+  PROJECT_OWNER: "adaptix-hk"
+  PROJECT_OWNER_TYPE: "organization"
+  PROJECT_NUMBER: 3
+  ISSUE_NO_FIELD: "Issue No."
+  REF_NO_FIELD: "Ref. No."
+  OVERALL_PREFIX: "DWSS"
+  PAD_LENGTH: 5
+
+jobs:
+  assign-ids:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Calculate and assign Issue No. and Ref. No.
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.PROJECT_TOKEN }}
+          script: |
+            const owner = process.env.PROJECT_OWNER;
+            const ownerType = process.env.PROJECT_OWNER_TYPE;
+            const projectNumber = parseInt(process.env.PROJECT_NUMBER, 10);
+            const issueNoFieldName = process.env.ISSUE_NO_FIELD;
+            const refNoFieldName = process.env.REF_NO_FIELD;
+            const overallPrefix = process.env.OVERALL_PREFIX;
+            const padLength = parseInt(process.env.PAD_LENGTH, 10);
+
+            const TYPE_PREFIX_MAP = {
+              Feature: "Feat",
+              Bug: "Bug",
+              Task: "Task"
+            };
+
+            const issueNodeId = context.payload.issue.node_id;
+            const issueTypeName = context.payload.issue.type?.name || null;
+            const targetRefPrefix = issueTypeName ? TYPE_PREFIX_MAP[issueTypeName] : null;
+
+            // 1. Fetch Project ID and Custom Field IDs
+            const projectQuery = `
+              query($owner: String!, $number: Int!) {
+                ${ownerType}(login: $owner) {
+                  projectV2(number: $number) {
+                    id
+                    fields(first: 50) {
+                      nodes {
+                        ... on ProjectV2Field { id name }
+                      }
+                    }
+                  }
+                }
+              }
+            `;
+            const projectData = await github.graphql(projectQuery, { owner, number: projectNumber });
+            const project = projectData[ownerType].projectV2;
+            const projectId = project.id;
+
+            const issueNoField = project.fields.nodes.find(f => f.name === issueNoFieldName);
+            const refNoField = project.fields.nodes.find(f => f.name === refNoFieldName);
+
+            if (!issueNoField || !refNoField) {
+              core.setFailed(`Could not find "${issueNoFieldName}" or "${refNoFieldName}" in Project #${projectNumber}.`);
+              return;
+            }
+
+            // 2. Add issue to project (returns existing item ID if already added)
+            const addItemMutation = `
+              mutation($projectId: ID!, $contentId: ID!) {
+                addProjectV2ItemById(input: { projectId: $projectId, contentId: $contentId }) {
+                  item { id }
+                }
+              }
+            `;
+            const addResult = await github.graphql(addItemMutation, {
+              projectId,
+              contentId: issueNodeId
+            });
+            const currentItemId = addResult.addProjectV2ItemById.item.id;
+
+            // 3. Scan all project items to find highest existing numbers
+            let hasNextPage = true;
+            let cursor = null;
+            let maxOverall = 0;
+            let maxRefForType = 0;
+            let currentIssueNo = "";
+            let currentRefNo = "";
+
+            const overallRegex = new RegExp(`^${overallPrefix}-(\\d+)$`);
+            const refRegex = targetRefPrefix ? new RegExp(`^${targetRefPrefix}-(\\d+)$`) : null;
+
+            const itemsQuery = `
+              query($projectId: ID!, $cursor: String) {
+                node(id: $projectId) {
+                  ... on ProjectV2 {
+                    items(first: 100, after: $cursor) {
+                      pageInfo { hasNextPage endCursor }
+                      nodes {
+                        id
+                        fieldValues(first: 20) {
+                          nodes {
+                            ... on ProjectV2ItemFieldTextValue {
+                              text
+                              field { ... on ProjectV2Field { name } }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            `;
+
+            while (hasNextPage) {
+              const res = await github.graphql(itemsQuery, { projectId, cursor });
+              const items = res.node.items;
+
+              for (const item of items.nodes) {
+                for (const fv of item.fieldValues.nodes) {
+                  if (!fv.field || !fv.text) continue;
+
+                  if (fv.field.name === issueNoFieldName) {
+                    if (item.id === currentItemId) currentIssueNo = fv.text;
+                    const match = fv.text.match(overallRegex);
+                    if (match) maxOverall = Math.max(maxOverall, parseInt(match[1], 10));
+                  }
+
+                  if (fv.field.name === refNoFieldName) {
+                    if (item.id === currentItemId) currentRefNo = fv.text;
+                    if (refRegex) {
+                      const match = fv.text.match(refRegex);
+                      if (match) maxRefForType = Math.max(maxRefForType, parseInt(match[1], 10));
+                    }
+                  }
+                }
+              }
+
+              hasNextPage = items.pageInfo.hasNextPage;
+              cursor = items.pageInfo.endCursor;
+            }
+
+            const updateField = async (fieldId, value) => {
+              const mutation = `
+                mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!, $value: String!) {
+                  updateProjectV2ItemFieldValue(input: {
+                    projectId: $projectId,
+                    itemId: $itemId,
+                    fieldId: $fieldId,
+                    value: { text: $value }
+                  }) {
+                    projectV2Item { id }
+                  }
+                }
+              `;
+              await github.graphql(mutation, { projectId, itemId: currentItemId, fieldId, value });
+            };
+
+            // 4. Assign permanent Issue No. (only if empty)
+            if (!currentIssueNo) {
+              const nextIssueNo = `${overallPrefix}-${String(maxOverall + 1).padStart(padLength, "0")}`;
+              await updateField(issueNoField.id, nextIssueNo);
+              core.info(`Assigned ${issueNoFieldName}: ${nextIssueNo}`);
+            }
+
+            // 5. Assign or reassign Ref. No.
+            if (targetRefPrefix && !currentRefNo.startsWith(`${targetRefPrefix}-`)) {
+              const nextRefNo = `${targetRefPrefix}-${String(maxRefForType + 1).padStart(padLength, "0")}`;
+              await updateField(refNoField.id, nextRefNo);
+              core.info(`Assigned ${refNoFieldName}: ${nextRefNo}`);
+            }
